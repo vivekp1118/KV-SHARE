@@ -1,8 +1,7 @@
+from __future__ import annotations
+
 import io
 import struct
-import threading
-import queue
-import time
 import pytest
 import msgpack
 
@@ -17,6 +16,7 @@ class MockSocket:
         self.timeout_val = None
 
     def settimeout(self, t):
+        # Stored for introspection; recv() always returns immediately in this mock.
         self.timeout_val = t
 
     def recv(self, n: int) -> bytes:
