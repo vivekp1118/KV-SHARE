@@ -53,16 +53,17 @@ if platform.system() == "Darwin":
 
 def _parse_args():
     p = argparse.ArgumentParser(description="KVM Server")
-    p.add_argument("--bind", default="0.0.0.0")
-    p.add_argument("--port", type=int, default=24800)
-    p.add_argument("--edge", choices=["left","right","top","bottom","none"], default="right")
-    p.add_argument("--no-clipboard", action="store_true")
-    p.add_argument("--kill-hotkey", default="ctrl+alt+shift+k")
-    p.add_argument("--panic-hotkey", default="ctrl+alt+shift+p")
-    p.add_argument("--config", default="pynput-share.toml")
-    p.add_argument("--log-level", default="INFO", choices=["DEBUG","INFO","WARNING","ERROR"])
-    p.add_argument("--debug-keys", action="store_true")
-    p.add_argument("--key", default=None)
+    p.add_argument("--host",  default=None, help="Bind address (default: 0.0.0.0)")
+    p.add_argument("--bind",  default=None, help="Alias for --host")
+    p.add_argument("--port",  type=int, default=None)
+    p.add_argument("--edge",  choices=["left","right","top","bottom","none"], default=None)
+    p.add_argument("--no-clipboard",  action="store_true")
+    p.add_argument("--kill-hotkey",   default=None)
+    p.add_argument("--panic-hotkey",  default=None)
+    p.add_argument("--config",        default="pynput-share.toml")
+    p.add_argument("--log-level",     default=None, choices=["DEBUG","INFO","WARNING","ERROR"])
+    p.add_argument("--debug-keys",    action="store_true")
+    p.add_argument("--key",           default=None)
     return p.parse_args()
 
 def _load_toml(path):
@@ -72,13 +73,19 @@ def _load_toml(path):
 def _merge_config(args, toml):
     net = toml.get("network", {}); feat = toml.get("features", {})
     hot = toml.get("hotkeys", {}); scr = toml.get("screen", {}); lg = toml.get("logging", {})
+    # CLI args override TOML; TOML overrides built-in defaults
+    bind_cli = args.host or args.bind  # --host and --bind are aliases
     return {
-        "bind": net.get("bind", args.bind), "port": net.get("port", args.port),
-        "edge": scr.get("edge", args.edge), "clipboard": feat.get("clipboard", not args.no_clipboard),
-        "kill_hotkey": hot.get("kill", args.kill_hotkey),
-        "panic_hotkey": hot.get("panic", args.panic_hotkey),
-        "log_level": lg.get("level", args.log_level), "log_file": lg.get("file", ""),
-        "debug_keys": args.debug_keys, "auth_key": args.key,
+        "bind":         bind_cli or net.get("bind", "0.0.0.0"),
+        "port":         args.port or net.get("port", DEFAULT_PORT),
+        "edge":         args.edge or scr.get("edge", "right"),
+        "clipboard":    feat.get("clipboard", not args.no_clipboard),
+        "kill_hotkey":  args.kill_hotkey or hot.get("kill",  "ctrl+alt+shift+k"),
+        "panic_hotkey": args.panic_hotkey or hot.get("panic", "ctrl+alt+shift+p"),
+        "log_level":    args.log_level or lg.get("level", "INFO"),
+        "log_file":     lg.get("file", ""),
+        "debug_keys":   args.debug_keys,
+        "auth_key":     args.key,
     }
 
 
@@ -561,11 +568,12 @@ def _listener_thread(state, cfg):
                            event_id=state.next_event_id(), ts=time.monotonic()))
         state.held_keys.discard(vk)
 
-    ml = M.Listener(on_move=on_move, on_click=on_click, on_scroll=on_scroll, suppress=False)
-    kl = K.Listener(on_press=on_press, on_release=on_release, suppress=False)
+    suppress = state.suppression_active
+    ml = M.Listener(on_move=on_move, on_click=on_click, on_scroll=on_scroll, suppress=suppress)
+    kl = K.Listener(on_press=on_press, on_release=on_release, suppress=suppress)
     state._active_listeners = (ml, kl)
     ml.start(); kl.start()
-    log.info("Listeners started")
+    log.info("Listeners started (suppress=%s)", suppress)
     ml.join(); kl.join()
 
 
@@ -663,6 +671,14 @@ def _run_watchdog_loop(state, disconnect_fn, release_fn, clear_sup_fn, restart_f
         stop_event.wait(WATCHDOG_INTERVAL)
 
 
+def _stop_active_listeners(state):
+    listeners = getattr(state, '_active_listeners', None)
+    if listeners:
+        for lsnr in listeners:
+            try: lsnr.stop()
+            except Exception: pass
+        state._active_listeners = None
+
 # §17 Edge watcher thread
 
 def _edge_watcher_thread(state, cfg, m_ctrl):
@@ -670,18 +686,26 @@ def _edge_watcher_thread(state, cfg, m_ctrl):
     edge = Edge[cfg["edge"].upper()]
     sw, sh = _get_screen_size()
     detector = EdgeDetector(edge=edge, screen_w=sw, screen_h=sh)
+    prev_x = prev_y = None
+    dt = 0.005
     while not state.stop_event.is_set():
         if state.forwarding:
+            prev_x = prev_y = None
             state.stop_event.wait(0.01); continue
         try:
             x, y = m_ctrl.position
         except Exception:
             state.stop_event.wait(0.05); continue
-        detector.update(x, y)
+        dx = (x - prev_x) if prev_x is not None else 0.0
+        dy = (y - prev_y) if prev_y is not None else 0.0
+        prev_x, prev_y = x, y
+        # Pass the axis-relevant delta for push-through accumulation
+        axis_delta = dx if edge in (Edge.LEFT, Edge.RIGHT) else dy
+        detector.update(x, y, dx=axis_delta, dt=dt)
         if detector.should_transition():
             detector.reset()
             _enter_forwarding(state, cfg, m_ctrl, x, y)
-        state.stop_event.wait(0.005)
+        state.stop_event.wait(dt)
 
 def _enter_forwarding(state, cfg, m_ctrl, x, y):
     log = logging.getLogger("server.edge")
@@ -690,6 +714,7 @@ def _enter_forwarding(state, cfg, m_ctrl, x, y):
             log.info("Edge: no healthy peer — suppressed")
             return
         state.forwarding = True
+        state.suppression_active = True
         state.local_cursor_pos = (x, y)
     sw, sh = _get_screen_size()
     edge = Edge[cfg["edge"].upper()]
@@ -702,16 +727,25 @@ def _enter_forwarding(state, cfg, m_ctrl, x, y):
     state.outbound_put(build_resync(held_keys=list(state.held_keys),
                                     held_buttons=list(state.held_buttons),
                                     modifiers=mods, lock_state=lock_state))
-    log.info("Entered forwarding (edge=%s)", cfg["edge"])
+    # Restart listener with suppress=True so local apps don't see forwarded input
+    _stop_active_listeners(state)
+    threading.Thread(target=_listener_thread, args=(state, cfg), daemon=True, name="listener").start()
+    log.info("Entered forwarding (edge=%s, suppress=True)", cfg["edge"])
 
 def _leave_forwarding(state, m_ctrl):
     log = logging.getLogger("server.edge")
     with state.lock:
         state.forwarding = False
+        state.suppression_active = False
         restore_pos = state.local_cursor_pos
     state.outbound_put(build_leave_screen(release_all=True))
     try: m_ctrl.position = restore_pos
     except Exception: pass
+    # Restart listener with suppress=False so local input works normally again
+    cfg = _cfg_ref[0]
+    _stop_active_listeners(state)
+    threading.Thread(target=_listener_thread, args=(state, cfg), daemon=True, name="listener").start()
+    log.info("Left forwarding (suppress=False)")
     log.info("Left forwarding")
 
 
@@ -858,7 +892,8 @@ def main():
     log = logging.getLogger("server")
 
     auth_token = cfg.get("auth_key") or generate_token()
-    print(f"Session key: {auth_token}  (port {cfg['port']})")
+    # Print to stdout only — never passed to any log handler (log files must not contain the token)
+    print(f"Session key: {auth_token}  (port {cfg['port']})", flush=True)
 
     state  = SessionState()
     k_ctrl = K.Controller()

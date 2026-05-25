@@ -66,14 +66,18 @@ if platform.system() == "Darwin":
 
 def _parse_args():
     p = argparse.ArgumentParser(description="KVM Client")
-    p.add_argument("--server", default=None, help="HOST:PORT")
-    p.add_argument("--key", default=None, help="Auth token")
+    p.add_argument("--server", default=None, help="HOST:PORT (combined, for backward compat)")
+    p.add_argument("--host",   default=None, help="Server hostname or IP")
+    p.add_argument("--port",   default=None, type=int, help="Server port")
+    p.add_argument("--key",    default=None, help="Auth token")
+    p.add_argument("--edge",   default=None, choices=["left", "right", "top", "bottom"],
+                   help="Return edge (default: left)")
     p.add_argument("--no-clipboard", action="store_true")
-    p.add_argument("--kill-hotkey", default="ctrl+alt+shift+k")
+    p.add_argument("--kill-hotkey",  default="ctrl+alt+shift+k")
     p.add_argument("--panic-hotkey", default="ctrl+alt+shift+p")
-    p.add_argument("--config", default="pynput-share.toml")
-    p.add_argument("--log-level", default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR"])
-    p.add_argument("--debug-keys", action="store_true")
+    p.add_argument("--config",       default="pynput-share.toml")
+    p.add_argument("--log-level",    default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR"])
+    p.add_argument("--debug-keys",   action="store_true")
     return p.parse_args()
 
 
@@ -89,9 +93,20 @@ def _merge_config(args, toml):
     feat = toml.get("features", {})
     hot  = toml.get("hotkeys", {})
     lg   = toml.get("logging", {})
-    server_arg = args.server or net.get("server", "")
+    scr  = toml.get("screen",  {})
+
+    # Build server string: explicit --host/--port beat --server beat TOML
+    if args.host:
+        port = args.port or net.get("port", DEFAULT_PORT)
+        server_arg = f"{args.host}:{port}"
+    elif args.server:
+        server_arg = args.server
+    else:
+        server_arg = net.get("server", "")
+
     return {
         "server":       server_arg,
+        "edge":         args.edge or scr.get("client_edge", "left"),
         "clipboard":    feat.get("clipboard", not args.no_clipboard),
         "kill_hotkey":  hot.get("kill",  args.kill_hotkey),
         "panic_hotkey": hot.get("panic", args.panic_hotkey),
@@ -427,6 +442,76 @@ def mark_applied(text):
     return clipboard_hash(text)
 
 # ---------------------------------------------------------------------------
+# §6b  INJECTION FEEDBACK-LOOP FILTER
+# ---------------------------------------------------------------------------
+# Injected events re-enter the pynput listener on the same machine.
+# We tag each injection with (vk, ts_ms) and filter in the listener.
+
+_FEEDBACK_WINDOW_MS = 50
+_recently_injected: dict = {}
+_fi_lock = threading.Lock()
+
+
+def mark_injected(vk: int) -> None:
+    ts_ms = int(time.monotonic() * 1000)
+    with _fi_lock:
+        _recently_injected[(vk, ts_ms)] = time.monotonic()
+        _prune_injected()
+
+
+def is_injected(vk: int) -> bool:
+    now_ms = int(time.monotonic() * 1000)
+    with _fi_lock:
+        _prune_injected()
+        for offset in range(-_FEEDBACK_WINDOW_MS, _FEEDBACK_WINDOW_MS + 1):
+            if (vk, now_ms + offset) in _recently_injected:
+                return True
+    return False
+
+
+def _prune_injected() -> None:
+    cutoff = time.monotonic() - (_FEEDBACK_WINDOW_MS / 500)
+    expired = [k for k, v in _recently_injected.items() if v < cutoff]
+    for k in expired:
+        del _recently_injected[k]
+
+
+# ---------------------------------------------------------------------------
+# §6c  MODIFIER RECONCILIATION
+# ---------------------------------------------------------------------------
+
+def build_modifier_snapshot(k_ctrl) -> dict:
+    try:
+        pressed = set()
+        if hasattr(k_ctrl, '_modifiers'):
+            pressed = {str(k) for k in k_ctrl._modifiers}
+        return {"pressed": list(pressed)}
+    except Exception:
+        return {"pressed": []}
+
+
+def reconcile_modifiers(snapshot: dict, k_ctrl) -> None:
+    try:
+        desired = set(snapshot.get("pressed", []))
+        current = set()
+        if hasattr(k_ctrl, '_modifiers'):
+            current = {str(k) for k in k_ctrl._modifiers}
+        to_press   = desired - current
+        to_release = current - desired
+        for name in to_release:
+            try:
+                k_ctrl.release(getattr(K.Key, name.replace("Key.", ""), None) or name)
+            except Exception:
+                pass
+        for name in to_press:
+            try:
+                k_ctrl.press(getattr(K.Key, name.replace("Key.", ""), None) or name)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+# ---------------------------------------------------------------------------
 # §7  PLATFORM HELPERS
 # ---------------------------------------------------------------------------
 
@@ -618,6 +703,7 @@ def _inject(msg, state, k_ctrl, m_ctrl, cfg):
         char = msg.get("char")
         try:
             key = K.KeyCode.from_char(char) if (char and len(char) == 1) else K.KeyCode.from_vk(vk)
+            mark_injected(vk)
             k_ctrl.press(key)
             state.held_keys.add(vk)
         except Exception as e:
@@ -627,6 +713,7 @@ def _inject(msg, state, k_ctrl, m_ctrl, cfg):
         vk = msg.get("vk", 0)
         try:
             key = K.KeyCode.from_vk(vk)
+            mark_injected(vk)
             k_ctrl.release(key)
             state.held_keys.discard(vk)
         except Exception as e:
@@ -668,6 +755,9 @@ def _inject(msg, state, k_ctrl, m_ctrl, cfg):
                                int(msg.get("entry_y_norm", 0.5) * sh))
         except Exception:
             pass
+        snap = msg.get("modifier_snapshot", {})
+        if snap:
+            reconcile_modifiers(snap, k_ctrl)
         state.forwarding = True
         log.info("ENTER_SCREEN — client active")
 
@@ -767,6 +857,7 @@ def _edge_watcher_thread(state, m_ctrl, return_edge: str = "left"):
 # ---------------------------------------------------------------------------
 
 BACKOFF_STEPS = [1, 2, 4, 8, 16, 30]
+AUTH_TIMEOUT  = 5.0
 
 
 def _reconnect_loop(state, cfg, k_ctrl, m_ctrl):
@@ -808,7 +899,7 @@ def _reconnect_loop(state, cfg, k_ctrl, m_ctrl):
             continue
 
         try:
-            sock.settimeout(5.0)
+            sock.settimeout(AUTH_TIMEOUT)
             sock.sendall(encode_frame(build_hello(
                 auth_key=auth_key, hostname=hostname, screen_w=sw, screen_h=sh)))
             resp = recv_frame(sock)
@@ -818,12 +909,16 @@ def _reconnect_loop(state, cfg, k_ctrl, m_ctrl):
             backoff_idx = min(backoff_idx + 1, len(BACKOFF_STEPS) - 1)
             continue
 
-        if not resp.get("accepted"):
-            log.error("Server rejected: %s", resp.get("reason", "?"))
+        resp_type = resp.get("t")
+        if resp_type != MSG_WELCOME or not resp.get("accepted"):
+            reason = resp.get("reason", "?")
+            log.error("Server rejected (t=%s reason=%s)", resp_type, reason)
             sock.close()
-            if resp.get("reason") == "auth":
+            if reason == "auth":
                 log.error("Wrong session key.")
                 state.stop_event.wait(5.0)
+            elif reason == "busy":
+                log.warning("Server is busy (already has a client) — will retry.")
             backoff_idx = min(backoff_idx + 1, len(BACKOFF_STEPS) - 1)
             continue
 
@@ -977,7 +1072,7 @@ def main():
     threading.Thread(target=_injector_thread,     args=(state, k_ctrl, m_ctrl, cfg), daemon=True, name="injector").start()
     threading.Thread(target=_sender_thread,       args=(state,),                     daemon=True, name="sender").start()
     threading.Thread(target=_heartbeat_thread,    args=(state,),                     daemon=True, name="heartbeat").start()
-    threading.Thread(target=_edge_watcher_thread, args=(state, m_ctrl),              daemon=True, name="edge").start()
+    threading.Thread(target=_edge_watcher_thread, args=(state, m_ctrl, cfg.get("edge", "left")), daemon=True, name="edge").start()
     threading.Thread(target=_clipboard_thread,    args=(state, cfg),                 daemon=True, name="clipboard").start()
     _start_watchdog(state, k_ctrl, m_ctrl)
 
