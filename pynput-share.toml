@@ -1,0 +1,20 @@
+[network]
+bind = "0.0.0.0"
+port = 24800
+server = "192.168.1.50:24800"
+
+[screen]
+edge = "right"
+target_monitor = 0
+
+[features]
+clipboard = true
+
+[hotkeys]
+kill = "ctrl+alt+shift+k"
+panic = "ctrl+alt+shift+p"
+lock_screen = "scroll_lock"
+
+[logging]
+level = "INFO"
+file = ""

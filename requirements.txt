@@ -1,0 +1,6 @@
+pynput>=1.7.6
+msgpack>=1.0.7
+pyperclip>=1.8.2
+tomli>=2.0.1; python_version < "3.11"
+pytest>=8.0
+pytest-timeout>=2.3
