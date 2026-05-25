@@ -529,8 +529,9 @@ def _listener_thread(state, cfg):
         now = time.monotonic()
         if now - _last_move_ts < MOUSE_MOVE_INTERVAL: return
         _last_move_ts = now
-        x_norm = max(0.0, min(1.0, x / state.peer_screen_w)) if state.peer_screen_w else 0.5
-        y_norm = max(0.0, min(1.0, y / state.peer_screen_h)) if state.peer_screen_h else 0.5
+        # Normalize against LOCAL screen dimensions (sw, sh from closure)
+        x_norm = max(0.0, min(1.0, x / sw)) if sw else 0.5
+        y_norm = max(0.0, min(1.0, y / sh)) if sh else 0.5
         state.outbound_put(build_mouse_move(x_norm=x_norm, y_norm=y_norm,
                            event_id=state.next_event_id(), ts=time.monotonic()))
 
@@ -677,6 +678,9 @@ def _stop_active_listeners(state):
         for lsnr in listeners:
             try: lsnr.stop()
             except Exception: pass
+        for lsnr in listeners:
+            try: lsnr.join(timeout=0.5)
+            except Exception: pass
         state._active_listeners = None
 
 # §17 Edge watcher thread
@@ -716,6 +720,9 @@ def _enter_forwarding(state, cfg, m_ctrl, x, y):
         state.forwarding = True
         state.suppression_active = True
         state.local_cursor_pos = (x, y)
+        # Snapshot held sets under lock to avoid race with listener callbacks
+        held_keys_snap    = list(state.held_keys)
+        held_buttons_snap = list(state.held_buttons)
     sw, sh = _get_screen_size()
     edge = Edge[cfg["edge"].upper()]
     dummy = EdgeDetector(edge=edge, screen_w=sw, screen_h=sh)
@@ -724,8 +731,8 @@ def _enter_forwarding(state, cfg, m_ctrl, x, y):
     state.outbound_put(build_leave_screen(release_all=False))
     state.outbound_put(build_enter_screen(entry_x_norm=ex, entry_y_norm=ey,
                                           modifiers=mods, lock_state=lock_state))
-    state.outbound_put(build_resync(held_keys=list(state.held_keys),
-                                    held_buttons=list(state.held_buttons),
+    state.outbound_put(build_resync(held_keys=held_keys_snap,
+                                    held_buttons=held_buttons_snap,
                                     modifiers=mods, lock_state=lock_state))
     # Restart listener with suppress=True so local apps don't see forwarded input
     _stop_active_listeners(state)
@@ -746,7 +753,6 @@ def _leave_forwarding(state, m_ctrl):
     _stop_active_listeners(state)
     threading.Thread(target=_listener_thread, args=(state, cfg), daemon=True, name="listener").start()
     log.info("Left forwarding (suppress=False)")
-    log.info("Left forwarding")
 
 
 # §18 Accept loop + auth
@@ -770,6 +776,11 @@ def _accept_loop(server_sock, state, auth_token, cfg, rate_limiter):
             try:
                 conn.settimeout(1.0)
                 conn.sendall(encode_frame(build_welcome(accepted=False, reason="busy")))
+                conn.shutdown(socket.SHUT_WR)
+                # Drain unread client data — on Windows, unread recv-buffer causes RST on close
+                try:
+                    while conn.recv(65536): pass
+                except Exception: pass
             except Exception: pass
             conn.close(); continue
         threading.Thread(target=_handle_new_client,
@@ -782,7 +793,6 @@ def _handle_new_client(conn, addr, state, auth_token, cfg, rate_limiter):
     try:
         conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         conn.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
-        conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
         conn.settimeout(5.0)
         msg = recv_frame(conn)
     except Exception as e:
@@ -793,21 +803,28 @@ def _handle_new_client(conn, addr, state, auth_token, cfg, rate_limiter):
     if not validate_token(auth_token, received_key):
         log.warning("Auth FAILED from %s", ip)
         rate_limiter.record_failure(ip)
-        try: conn.sendall(encode_frame(build_welcome(accepted=False, reason="auth")))
+        try:
+            conn.sendall(encode_frame(build_welcome(accepted=False, reason="auth")))
+            conn.shutdown(socket.SHUT_WR)
         except Exception: pass
         conn.close(); return
     log.info("Auth OK from %s (%s)", ip, msg.get("hostname", "?"))
+    # Only set SO_LINGER after auth succeeds (setting it earlier causes RST before rejection data is read)
+    try: conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+    except Exception: pass
+    # Send WELCOME BEFORE exposing conn via peer_socket to avoid receiver TOCTOU
+    try:
+        conn.sendall(encode_frame(build_welcome(accepted=True)))
+    except Exception as e:
+        log.error("Failed sending WELCOME: %s", e)
+        conn.close(); return
     with state.lock:
         state.peer_screen_w = msg.get("screen_w", 1920)
         state.peer_screen_h = msg.get("screen_h", 1080)
         state.peer_socket = conn
         state.remote_healthy = True
-        state.last_pong_received = time.monotonic()
-    try:
-        conn.sendall(encode_frame(build_welcome(accepted=True)))
-    except Exception as e:
-        log.error("Failed sending WELCOME: %s", e)
-        _trigger_disconnect(state); return
+        state.last_pong_received  = time.monotonic()
+        state.sender_last_progress = time.monotonic()  # prevent watchdog stale-sender false-positive
     log.info("Client connected: %s, screen %dx%d", msg.get("hostname","?"),
              state.peer_screen_w, state.peer_screen_h)
 

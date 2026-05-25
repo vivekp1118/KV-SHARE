@@ -22,6 +22,7 @@ import secrets
 import dataclasses
 import enum
 import random
+import getpass
 
 # ---------------------------------------------------------------------------
 # tomllib / tomli
@@ -470,7 +471,7 @@ def is_injected(vk: int) -> bool:
 
 
 def _prune_injected() -> None:
-    cutoff = time.monotonic() - (_FEEDBACK_WINDOW_MS / 500)
+    cutoff = time.monotonic() - (_FEEDBACK_WINDOW_MS / 1000)
     expired = [k for k, v in _recently_injected.items() if v < cutoff]
     for k in expired:
         del _recently_injected[k]
@@ -755,7 +756,7 @@ def _inject(msg, state, k_ctrl, m_ctrl, cfg):
                                int(msg.get("entry_y_norm", 0.5) * sh))
         except Exception:
             pass
-        snap = msg.get("modifier_snapshot", {})
+        snap = msg.get("modifiers_snapshot", {})
         if snap:
             reconcile_modifiers(snap, k_ctrl)
         state.forwarding = True
@@ -873,7 +874,7 @@ def _reconnect_loop(state, cfg, k_ctrl, m_ctrl):
         host = server
         port = DEFAULT_PORT
 
-    auth_key = cfg.get("auth_key") or input("Session key: ").strip()
+    auth_key = cfg.get("auth_key") or getpass.getpass("Session key: ")
     hostname = socket.gethostname()
     sw, sh   = _get_screen_size()
 
@@ -935,6 +936,12 @@ def _reconnect_loop(state, cfg, k_ctrl, m_ctrl):
             if not still_connected:
                 break
             state.stop_event.wait(0.1)
+
+        # Ensure local sock reference is closed on clean stop
+        if state.stop_event.is_set():
+            try: sock.close()
+            except Exception: pass
+            break
 
         if time.monotonic() - connect_ts < PROBATION_SECS:
             backoff_idx = min(backoff_idx + 1, len(BACKOFF_STEPS) - 1)
