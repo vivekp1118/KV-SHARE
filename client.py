@@ -86,8 +86,8 @@ def _parse_args():
     p.add_argument("--edge",   default=None, choices=["left", "right", "top", "bottom"],
                    help="Return edge (default: left)")
     p.add_argument("--no-clipboard", action="store_true")
-    p.add_argument("--kill-hotkey",  default="ctrl+alt+shift+k")
-    p.add_argument("--panic-hotkey", default="ctrl+alt+shift+p")
+    p.add_argument("--kill-hotkey",  default="ctrl+alt+k")
+    p.add_argument("--panic-hotkey", default="ctrl+alt+p")
     p.add_argument("--config",       default="pynput-share.toml")
     p.add_argument("--log-level",    default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR"])
     p.add_argument("--debug-keys",   action="store_true")
@@ -126,7 +126,7 @@ def _merge_config(args, toml):
         "log_level":    lg.get("level",  args.log_level),
         "log_file":     lg.get("file",   ""),
         "debug_keys":   args.debug_keys,
-        "auth_key":     args.key,
+        "auth_key":     args.key or net.get("key"),
     }
 
 # ---------------------------------------------------------------------------

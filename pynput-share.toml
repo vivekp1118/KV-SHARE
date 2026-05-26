@@ -11,8 +11,8 @@ target_monitor = 0
 clipboard = true
 
 [hotkeys]
-kill = "ctrl+alt+shift+k"
-panic = "ctrl+alt+shift+p"
+kill = "ctrl+alt+k"
+panic = "ctrl+alt+p"
 lock_screen = "scroll_lock"
 
 [logging]

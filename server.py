@@ -40,6 +40,22 @@ if platform.system() == "Darwin":
     # Server needs exactly two macOS permissions — check both at startup with clear guidance.
     # Accessibility  — for mouse/keyboard controller (cursor restore, panic release)
     # Input Monitoring — for K.Listener + M.Listener (input capture)
+
+    # Install a threading.excepthook to convert the pyobjc KeyError('AXIsProcessTrusted')
+    # crash (which occurs when Input Monitoring is denied on Python 3.9/CommandLineTools)
+    # into a clean, actionable error instead of a raw traceback.
+    _orig_thread_excepthook = threading.excepthook
+    def _darwin_thread_excepthook(args):
+        if isinstance(args.exc_value, KeyError) and "AXIsProcessTrusted" in str(args.exc_value):
+            print("\n[macOS] pynput listener crashed — Input Monitoring permission not granted.", file=sys.stderr)
+            print("  System Settings → Privacy & Security → Input Monitoring", file=sys.stderr)
+            print("  Add & enable your terminal app (Terminal / iTerm2 / etc.), then restart.\n", file=sys.stderr)
+            print("  If permission is already granted, try upgrading:", file=sys.stderr)
+            print("    pip3 install --upgrade pynput pyobjc-framework-ApplicationServices\n", file=sys.stderr)
+            os._exit(1)
+        _orig_thread_excepthook(args)
+    threading.excepthook = _darwin_thread_excepthook
+
     _darwin_ok = True
     try:
         from pynput import keyboard as _K
@@ -87,12 +103,12 @@ def _merge_config(args, toml):
         "port":         args.port or net.get("port", DEFAULT_PORT),
         "edge":         args.edge or scr.get("edge", "right"),
         "clipboard":    feat.get("clipboard", not args.no_clipboard),
-        "kill_hotkey":  args.kill_hotkey or hot.get("kill",  "ctrl+alt+shift+k"),
-        "panic_hotkey": args.panic_hotkey or hot.get("panic", "ctrl+alt+shift+p"),
+        "kill_hotkey":  args.kill_hotkey or hot.get("kill",  "ctrl+alt+k"),
+        "panic_hotkey": args.panic_hotkey or hot.get("panic", "ctrl+alt+p"),
         "log_level":    args.log_level or lg.get("level", "INFO"),
         "log_file":     lg.get("file", ""),
         "debug_keys":   args.debug_keys,
-        "auth_key":     args.key,
+        "auth_key":     args.key or net.get("key"),
     }
 
 
@@ -520,26 +536,13 @@ def _parse_hotkey(combo: str):
     return frozenset(result)
 
 def _start_kill_switch(cfg, kill_fn, panic_fn):
-    kill_combo  = _parse_hotkey(cfg["kill_hotkey"])
-    panic_combo = _parse_hotkey(cfg["panic_hotkey"])
-    if platform.system() == "Darwin":
-        # On macOS: store refs so the main K.Listener handles hotkeys.
-        # This avoids creating a second K.Listener (which triggers a second
-        # Input Monitoring permission prompt).
-        _kill_combo_ref[0]  = kill_combo
-        _panic_combo_ref[0] = panic_combo
-        _kill_fn_ref[0]     = kill_fn
-        _panic_fn_ref[0]    = panic_fn
-        return None
-    # Windows / Linux: separate listener is safer (survives main listener crash)
-    current = set()
-    def on_press(key):
-        current.add(key)
-        if frozenset(current) == kill_combo: kill_fn()
-        elif frozenset(current) == panic_combo: panic_fn()
-    def on_release(key): current.discard(key)
-    lst = K.Listener(on_press=on_press, on_release=on_release)
-    lst.daemon = True; lst.start(); return lst
+    # Kill switch is always handled inside the main listener so it fires
+    # even when the listener is running with suppress=True (forwarding mode).
+    # A separate K.Listener would be blocked by OS-level suppression.
+    _kill_combo_ref[0]  = _parse_hotkey(cfg["kill_hotkey"])
+    _panic_combo_ref[0] = _parse_hotkey(cfg["panic_hotkey"])
+    _kill_fn_ref[0]     = kill_fn
+    _panic_fn_ref[0]    = panic_fn
 
 def _soft_kill(state, k_ctrl, m_ctrl):
     log = logging.getLogger("server")
@@ -609,14 +612,10 @@ def _listener_thread(state, cfg):
 
     def on_press(key):
         state.last_listener_event = time.monotonic()
-        # On macOS, the kill switch runs inside this listener (no separate Listener)
-        if _kill_combo_ref[0] is not None:
-            _ks_current_keys.add(key)
-            combo = frozenset(_ks_current_keys)
-            kill_fn  = _kill_fn_ref[0]
-            panic_fn = _panic_fn_ref[0]
-            if kill_fn  and combo == _kill_combo_ref[0]:  kill_fn();  return
-            if panic_fn and combo == _panic_combo_ref[0]: panic_fn(); return
+        _ks_current_keys.add(key)
+        combo = frozenset(_ks_current_keys)
+        if _kill_fn_ref[0]  and combo == _kill_combo_ref[0]:  _kill_fn_ref[0]();  return
+        if _panic_fn_ref[0] and combo == _panic_combo_ref[0]: _panic_fn_ref[0](); return
         if not state.forwarding: return
         vk = getattr(key, 'vk', None) or 0
         scancode = getattr(key, '_scan', 0) or 0
@@ -627,8 +626,7 @@ def _listener_thread(state, cfg):
 
     def on_release(key):
         state.last_listener_event = time.monotonic()
-        if _kill_combo_ref[0] is not None:
-            _ks_current_keys.discard(key)
+        _ks_current_keys.discard(key)
         if not state.forwarding: return
         vk = getattr(key, 'vk', None) or 0
         scancode = getattr(key, '_scan', 0) or 0
@@ -636,12 +634,11 @@ def _listener_thread(state, cfg):
                            event_id=state.next_event_id(), ts=time.monotonic()))
         state.held_keys.discard(vk)
 
-    suppress = state.suppression_active
-    ml = M.Listener(on_move=on_move, on_click=on_click, on_scroll=on_scroll, suppress=suppress)
-    kl = K.Listener(on_press=on_press, on_release=on_release, suppress=suppress)
+    ml = M.Listener(on_move=on_move, on_click=on_click, on_scroll=on_scroll)
+    kl = K.Listener(on_press=on_press, on_release=on_release)
     state._active_listeners = (ml, kl)
     ml.start(); kl.start()
-    log.info("Listeners started (suppress=%s)", suppress)
+    log.info("Listeners started")
     ml.join(); kl.join()
 
 
@@ -782,12 +779,9 @@ def _enter_forwarding(state, cfg, m_ctrl, x, y):
     log = logging.getLogger("server.edge")
     with state.lock:
         if not state.remote_healthy:
-            log.info("Edge: no healthy peer — suppressed")
             return
         state.forwarding = True
-        state.suppression_active = True
         state.local_cursor_pos = (x, y)
-        # Snapshot held sets under lock to avoid race with listener callbacks
         held_keys_snap    = list(state.held_keys)
         held_buttons_snap = list(state.held_buttons)
     sw, sh = _get_screen_size()
@@ -801,30 +795,17 @@ def _enter_forwarding(state, cfg, m_ctrl, x, y):
     state.outbound_put(build_resync(held_keys=held_keys_snap,
                                     held_buttons=held_buttons_snap,
                                     modifiers=mods, lock_state=lock_state))
-    # Restart listener with suppress=True so local apps don't see forwarded input.
-    # On macOS: skip restart to avoid repeated Accessibility/Input Monitoring prompts;
-    # software forwarding flag prevents forwarding when not active.
-    if platform.system() != "Darwin":
-        _stop_active_listeners(state)
-        threading.Thread(target=_listener_thread, args=(state, cfg), daemon=True, name="listener").start()
-    log.info("Entered forwarding (edge=%s, suppress=%s)", cfg["edge"],
-             "True" if platform.system() != "Darwin" else "software-only")
+    log.info("Entered forwarding (edge=%s)", cfg["edge"])
 
 def _leave_forwarding(state, m_ctrl):
     log = logging.getLogger("server.edge")
     with state.lock:
         state.forwarding = False
-        state.suppression_active = False
         restore_pos = state.local_cursor_pos
     state.outbound_put(build_leave_screen(release_all=True))
     try: m_ctrl.position = restore_pos
     except Exception: pass
-    # Restart listener with suppress=False (non-macOS only — see _enter_forwarding note)
-    if platform.system() != "Darwin":
-        cfg = _cfg_ref[0]
-        _stop_active_listeners(state)
-        threading.Thread(target=_listener_thread, args=(state, cfg), daemon=True, name="listener").start()
-    log.info("Left forwarding (suppress=False)")
+    log.info("Left forwarding")
 
 
 # §18 Accept loop + auth

@@ -1,17 +1,20 @@
 {
   "permissions": {
     "allow": [
-      "Bash(git *)",
-      "Bash(pip *)",
-      "Bash(python *)",
+      "Bash(git add *)",
+      "Bash(git commit *)",
+      "Bash(git init*)",
+      "Bash(git checkout *)",
+      "Bash(git merge *)",
+      "Bash(pip install *)",
       "Bash(pytest *)",
       "Bash(mkdir *)",
-      "Bash(cd *)",
-      "Read(*)",
-      "Write(*)",
-      "Edit(*)",
-      "Glob(*)",
-      "Grep(*)"
+      "Bash(New-Item *)",
+      "Bash(Get-ChildItem *)",
+      "Bash(Get-Content *)",
+      "Bash(Set-Content *)",
+      "Bash(Out-File *)",
+      "Bash(Remove-Item *)"
     ]
   }
 }

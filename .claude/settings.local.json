@@ -1,0 +1,13 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(mkdir -p \"C:\\\\TEMP\\\\PYTHON-KVM\\\\docs\\\\superpowers\\\\plans\")",
+      "Bash(mkdir -p \"C:\\\\TEMP\\\\PYTHON-KVM\\\\tests\")",
+      "PowerShell(pip install *)",
+      "Bash(pip show *)",
+      "Bash(not exist *)",
+      "Bash(pytest *)",
+      "PowerShell(Get-Content *)"
+    ]
+  }
+}
