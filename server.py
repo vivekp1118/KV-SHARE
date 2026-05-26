@@ -411,18 +411,52 @@ def mark_applied(text: str) -> bytes:
 
 # §9 Platform helpers
 
-def _get_screen_size():
+_screen_size_cache: tuple = (0, 0)
+
+def _get_screen_size() -> tuple:
+    """Return cached screen size. Cache must be primed on the main thread before any threads start."""
+    if _screen_size_cache[0]:
+        return _screen_size_cache
+    return _detect_screen_size()
+
+def _detect_screen_size() -> tuple:
     if platform.system() == "Windows":
-        import ctypes
-        u = ctypes.windll.user32
-        return u.GetSystemMetrics(0), u.GetSystemMetrics(1)
+        try:
+            import ctypes
+            u = ctypes.windll.user32
+            return u.GetSystemMetrics(0), u.GetSystemMetrics(1)
+        except Exception:
+            pass
+    if platform.system() == "Darwin":
+        try:
+            from AppKit import NSScreen  # type: ignore
+            frame = NSScreen.mainScreen().frame()
+            return int(frame.size.width), int(frame.size.height)
+        except Exception:
+            pass
+        try:
+            import subprocess, re
+            out = subprocess.check_output(
+                ["system_profiler", "SPDisplaysDataType"], text=True, timeout=3)
+            m = re.search(r"Resolution:\s*(\d+)\s*x\s*(\d+)", out)
+            if m:
+                return int(m.group(1)), int(m.group(2))
+        except Exception:
+            pass
     try:
         import tkinter as tk
         r = tk.Tk(); r.withdraw()
         w, h = r.winfo_screenwidth(), r.winfo_screenheight()
         r.destroy(); return w, h
     except Exception:
-        return 1920, 1080
+        pass
+    return 1920, 1080
+
+def _prime_screen_size_cache() -> tuple:
+    """Call once from main() on the main thread before any threads start."""
+    global _screen_size_cache
+    _screen_size_cache = _detect_screen_size()
+    return _screen_size_cache
 
 def _get_lock_state():
     return {}  # v1 stub
@@ -911,6 +945,10 @@ def main():
     auth_token = cfg.get("auth_key") or generate_token()
     # Print to stdout only — never passed to any log handler (log files must not contain the token)
     print(f"Session key: {auth_token}  (port {cfg['port']})", flush=True)
+
+    # Prime screen-size cache on the main thread — tkinter/AppKit must not be called from threads
+    sw, sh = _prime_screen_size_cache()
+    log.info("Screen size: %dx%d", sw, sh)
 
     state  = SessionState()
     k_ctrl = K.Controller()
