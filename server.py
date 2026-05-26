@@ -37,16 +37,23 @@ if platform.system() == "Windows":
         pass
 
 if platform.system() == "Darwin":
+    # Server needs exactly two macOS permissions — check both at startup with clear guidance.
+    # Accessibility  — for mouse/keyboard controller (cursor restore, panic release)
+    # Input Monitoring — for K.Listener + M.Listener (input capture)
+    _darwin_ok = True
     try:
         from pynput import keyboard as _K
         _probe = _K.Controller()
-        _probe.press(_K.Key.shift)
-        _probe.release(_K.Key.shift)
+        _probe.press(_K.Key.shift); _probe.release(_K.Key.shift)
         del _probe
     except Exception as _e:
-        if "accessibility" in str(_e).lower() or "axisui" in str(_e).lower():
-            print("ERROR: Go to System Settings → Privacy & Security → Accessibility", file=sys.stderr)
-            sys.exit(1)
+        if "accessibility" in str(_e).lower() or "axisui" in str(_e).lower() or "1719" in str(_e):
+            print("\n[macOS] Accessibility permission required.", file=sys.stderr)
+            print("  System Settings → Privacy & Security → Accessibility", file=sys.stderr)
+            print("  Add & enable: your terminal app (Terminal / iTerm2 / etc.)\n", file=sys.stderr)
+            _darwin_ok = False
+    if not _darwin_ok:
+        sys.exit(1)
 
 
 # §2 Config: argparse + TOML merge
@@ -468,6 +475,12 @@ _k_ctrl_ref: list = [None]
 _m_ctrl_ref: list = [None]
 _cfg_ref:    list = [{}]
 _server_sock_ref: list = [None]
+# macOS: kill/panic callbacks stored here so main K.Listener can handle them
+_kill_fn_ref:  list = [None]
+_panic_fn_ref: list = [None]
+_kill_combo_ref:  list = [None]
+_panic_combo_ref: list = [None]
+_ks_current_keys: set = set()  # tracked in main listener on macOS
 
 def _release_all(state, k_ctrl, m_ctrl):
     for key in list(state.held_keys):
@@ -507,8 +520,18 @@ def _parse_hotkey(combo: str):
     return frozenset(result)
 
 def _start_kill_switch(cfg, kill_fn, panic_fn):
-    kill_combo = _parse_hotkey(cfg["kill_hotkey"])
+    kill_combo  = _parse_hotkey(cfg["kill_hotkey"])
     panic_combo = _parse_hotkey(cfg["panic_hotkey"])
+    if platform.system() == "Darwin":
+        # On macOS: store refs so the main K.Listener handles hotkeys.
+        # This avoids creating a second K.Listener (which triggers a second
+        # Input Monitoring permission prompt).
+        _kill_combo_ref[0]  = kill_combo
+        _panic_combo_ref[0] = panic_combo
+        _kill_fn_ref[0]     = kill_fn
+        _panic_fn_ref[0]    = panic_fn
+        return None
+    # Windows / Linux: separate listener is safer (survives main listener crash)
     current = set()
     def on_press(key):
         current.add(key)
@@ -586,6 +609,14 @@ def _listener_thread(state, cfg):
 
     def on_press(key):
         state.last_listener_event = time.monotonic()
+        # On macOS, the kill switch runs inside this listener (no separate Listener)
+        if _kill_combo_ref[0] is not None:
+            _ks_current_keys.add(key)
+            combo = frozenset(_ks_current_keys)
+            kill_fn  = _kill_fn_ref[0]
+            panic_fn = _panic_fn_ref[0]
+            if kill_fn  and combo == _kill_combo_ref[0]:  kill_fn();  return
+            if panic_fn and combo == _panic_combo_ref[0]: panic_fn(); return
         if not state.forwarding: return
         vk = getattr(key, 'vk', None) or 0
         scancode = getattr(key, '_scan', 0) or 0
@@ -596,6 +627,8 @@ def _listener_thread(state, cfg):
 
     def on_release(key):
         state.last_listener_event = time.monotonic()
+        if _kill_combo_ref[0] is not None:
+            _ks_current_keys.discard(key)
         if not state.forwarding: return
         vk = getattr(key, 'vk', None) or 0
         scancode = getattr(key, '_scan', 0) or 0
@@ -768,10 +801,14 @@ def _enter_forwarding(state, cfg, m_ctrl, x, y):
     state.outbound_put(build_resync(held_keys=held_keys_snap,
                                     held_buttons=held_buttons_snap,
                                     modifiers=mods, lock_state=lock_state))
-    # Restart listener with suppress=True so local apps don't see forwarded input
-    _stop_active_listeners(state)
-    threading.Thread(target=_listener_thread, args=(state, cfg), daemon=True, name="listener").start()
-    log.info("Entered forwarding (edge=%s, suppress=True)", cfg["edge"])
+    # Restart listener with suppress=True so local apps don't see forwarded input.
+    # On macOS: skip restart to avoid repeated Accessibility/Input Monitoring prompts;
+    # software forwarding flag prevents forwarding when not active.
+    if platform.system() != "Darwin":
+        _stop_active_listeners(state)
+        threading.Thread(target=_listener_thread, args=(state, cfg), daemon=True, name="listener").start()
+    log.info("Entered forwarding (edge=%s, suppress=%s)", cfg["edge"],
+             "True" if platform.system() != "Darwin" else "software-only")
 
 def _leave_forwarding(state, m_ctrl):
     log = logging.getLogger("server.edge")
@@ -782,10 +819,11 @@ def _leave_forwarding(state, m_ctrl):
     state.outbound_put(build_leave_screen(release_all=True))
     try: m_ctrl.position = restore_pos
     except Exception: pass
-    # Restart listener with suppress=False so local input works normally again
-    cfg = _cfg_ref[0]
-    _stop_active_listeners(state)
-    threading.Thread(target=_listener_thread, args=(state, cfg), daemon=True, name="listener").start()
+    # Restart listener with suppress=False (non-macOS only — see _enter_forwarding note)
+    if platform.system() != "Darwin":
+        cfg = _cfg_ref[0]
+        _stop_active_listeners(state)
+        threading.Thread(target=_listener_thread, args=(state, cfg), daemon=True, name="listener").start()
     log.info("Left forwarding (suppress=False)")
 
 

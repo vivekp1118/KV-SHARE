@@ -59,7 +59,19 @@ if platform.system() == "Windows":
         pass
 
 if platform.system() == "Darwin":
-    logging.warning("macOS: ensure Accessibility permissions are granted for pynput.")
+    # Client only needs Accessibility (for K.Controller + M.Controller injection).
+    # It does NOT need Input Monitoring — no keyboard/mouse listener is created.
+    try:
+        from pynput import keyboard as _K
+        _probe = _K.Controller()
+        _probe.press(_K.Key.shift); _probe.release(_K.Key.shift)
+        del _probe
+    except Exception as _e:
+        if "accessibility" in str(_e).lower() or "axisui" in str(_e).lower() or "1719" in str(_e):
+            print("\n[macOS] Accessibility permission required.", file=sys.stderr)
+            print("  System Settings → Privacy & Security → Accessibility", file=sys.stderr)
+            print("  Add & enable: your terminal app (Terminal / iTerm2 / etc.)\n", file=sys.stderr)
+            sys.exit(1)
 
 # ---------------------------------------------------------------------------
 # §1  CONFIG
@@ -631,6 +643,11 @@ def _parse_hotkey(combo):
 
 
 def _start_kill_switch(cfg, kill_fn, panic_fn):
+    if platform.system() == "Darwin":
+        # The client never creates a K.Listener on macOS — it only injects, never captures.
+        # A K.Listener solely for the kill switch would trigger an Input Monitoring permission
+        # prompt that is otherwise unnecessary.  Ctrl+C (SIGINT) cleanly exits the process.
+        return None
     kill_combo  = _parse_hotkey(cfg["kill_hotkey"])
     panic_combo = _parse_hotkey(cfg["panic_hotkey"])
     current = set()
